@@ -5,10 +5,7 @@ use std::{
     mem,
     os::windows::ffi::OsStringExt,
     ptr, slice,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, OnceLock,
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
@@ -64,22 +61,6 @@ const PKEY_DEVICES_AUDIODEVICE_RAWPROCESSINGSUPPORTED: PROPERTYKEY = PROPERTYKEY
 
 const DEFAULT_FLAGS: u32 = Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
 
-/// Whether capture clients ask for raw streams; see [`set_raw_capture`].
-static RAW_CAPTURE: AtomicBool = AtomicBool::new(false);
-
-/// Requests raw capture streams (`AUDCLNT_STREAMOPTIONS_RAW`) from capture devices that
-/// support them, bypassing the optional effects Windows and the driver apply to the
-/// microphone (noise suppression, gain control, Voice Clarity, ...). Only always-on
-/// endpoint processing remains.
-///
-/// Applies to audio clients created after the call, so set it before querying or opening
-/// devices. Devices without raw support, and loopback capture of output devices, are
-/// unaffected. In raw mode the device may report a different default format, such as the
-/// native channels of a microphone array.
-pub fn set_raw_capture(enabled: bool) {
-    RAW_CAPTURE.store(enabled, Ordering::Relaxed);
-}
-
 /// Wrapper because of that stupid decision to remove `Send` and `Sync` from raw pointers.
 #[derive(Clone)]
 struct IAudioClientWrapper(Audio::IAudioClient);
@@ -101,6 +82,8 @@ pub struct Device {
     /// We cache an uninitialized `IAudioClient` so that we can call functions from it without
     /// having to create/destroy audio clients all the time.
     future_audio_client: Arc<Mutex<Option<IAudioClientWrapper>>>, // TODO: add NonZero around the ptr
+    /// Ask capture clients for raw streams; see [`Device::set_raw_capture`].
+    raw_capture: bool,
 }
 
 impl DeviceTrait for Device {
@@ -545,6 +528,7 @@ impl Device {
         Device {
             device: DeviceHandle::Specific(device),
             future_audio_client: Arc::new(Mutex::new(None)),
+            raw_capture: false,
         }
     }
 
@@ -552,6 +536,7 @@ impl Device {
         Device {
             device: DeviceHandle::DefaultOutput,
             future_audio_client: Arc::new(Mutex::new(None)),
+            raw_capture: false,
         }
     }
 
@@ -559,6 +544,7 @@ impl Device {
         Device {
             device: DeviceHandle::DefaultInput,
             future_audio_client: Arc::new(Mutex::new(None)),
+            raw_capture: false,
         }
     }
 
@@ -571,8 +557,25 @@ impl Device {
         }
     }
 
+    /// Requests raw capture streams (`AUDCLNT_STREAMOPTIONS_RAW`) from this device when it
+    /// supports them, bypassing the optional effects Windows and the driver apply to the
+    /// microphone (noise suppression, gain control, Voice Clarity, ...). Only always-on
+    /// endpoint processing remains. Off by default.
+    ///
+    /// Set it before querying formats or building a stream: in raw mode the device may report
+    /// a different default format, such as the native channels of a microphone array. Applies
+    /// to this handle and clones made after the call. Loopback capture of output devices is
+    /// unaffected.
+    pub fn set_raw_capture(&mut self, enabled: bool) {
+        if self.raw_capture != enabled {
+            self.raw_capture = enabled;
+            // The cached client may have been created with the other setting.
+            self.future_audio_client = Arc::new(Mutex::new(None));
+        }
+    }
+
     /// Whether the endpoint supports raw streams (`AUDCLNT_STREAMOPTIONS_RAW`), which
-    /// [`set_raw_capture`] asks for. For the default device, the current one's.
+    /// [`Device::set_raw_capture`] asks for. For the default device, the current one's.
     pub fn raw_processing_supported(&self) -> bool {
         com::com_initialized();
         let Some(device) = self.immdevice() else {
@@ -637,7 +640,7 @@ impl Device {
         };
 
         // Before any format query, so the formats reported are the raw stream's.
-        if RAW_CAPTURE.load(Ordering::Relaxed)
+        if self.raw_capture
             && self.data_flow() == Audio::eCapture
             && self.raw_processing_supported()
         {

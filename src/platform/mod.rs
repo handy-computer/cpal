@@ -20,11 +20,6 @@ pub use self::platform_impl::*;
 #[cfg_attr(docsrs, doc(cfg(feature = "jack")))]
 pub use crate::host::jack::Host as JackHost;
 
-/// Requests raw capture streams on WASAPI, bypassing the optional microphone effects.
-/// See the WASAPI `Device::raw_processing_supported` for whether a device supports them.
-#[cfg(windows)]
-pub use crate::host::wasapi::set_raw_capture as wasapi_set_raw_capture;
-
 #[cfg(all(
     any(
         target_os = "linux",
