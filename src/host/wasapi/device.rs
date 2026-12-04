@@ -28,7 +28,7 @@ use windows::{
             Com,
             Com::{StructuredStorage, STGM_READ},
             Threading,
-            Variant::{VT_LPWSTR, VT_UI4},
+            Variant::{VT_BOOL, VT_LPWSTR, VT_UI4},
         },
         UI::Shell::PropertiesSystem::IPropertyStore,
     },
@@ -50,6 +50,13 @@ const PKEY_AUDIOENDPOINT_FORMFACTOR: PROPERTYKEY = PROPERTYKEY {
 const PKEY_AUDIOENDPOINT_JACKSUBTYPE: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
     pid: 8,
+};
+
+/// PKEY_Devices_AudioDevice_RawProcessingSupported - VT_BOOL, whether the endpoint accepts
+/// `AUDCLNT_STREAMOPTIONS_RAW`.
+const PKEY_DEVICES_AUDIODEVICE_RAWPROCESSINGSUPPORTED: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x8943b373_388c_4395_b557_bc6dbaffafdb),
+    pid: 2,
 };
 
 const DEFAULT_FLAGS: u32 = Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
@@ -75,6 +82,8 @@ pub struct Device {
     /// We cache an uninitialized `IAudioClient` so that we can call functions from it without
     /// having to create/destroy audio clients all the time.
     future_audio_client: Arc<Mutex<Option<IAudioClientWrapper>>>, // TODO: add NonZero around the ptr
+    /// Ask capture clients for raw streams; see [`Device::set_raw_capture`].
+    raw_capture: bool,
 }
 
 impl DeviceTrait for Device {
@@ -519,6 +528,7 @@ impl Device {
         Device {
             device: DeviceHandle::Specific(device),
             future_audio_client: Arc::new(Mutex::new(None)),
+            raw_capture: false,
         }
     }
 
@@ -526,6 +536,7 @@ impl Device {
         Device {
             device: DeviceHandle::DefaultOutput,
             future_audio_client: Arc::new(Mutex::new(None)),
+            raw_capture: false,
         }
     }
 
@@ -533,6 +544,7 @@ impl Device {
         Device {
             device: DeviceHandle::DefaultInput,
             future_audio_client: Arc::new(Mutex::new(None)),
+            raw_capture: false,
         }
     }
 
@@ -542,6 +554,37 @@ impl Device {
             DeviceHandle::DefaultOutput => current_default_endpoint(Audio::eRender),
             DeviceHandle::DefaultInput => current_default_endpoint(Audio::eCapture),
             DeviceHandle::Specific(device) => Some(device.clone()),
+        }
+    }
+
+    /// Asks for raw capture streams (`AUDCLNT_STREAMOPTIONS_RAW`), skipping optional mic effects
+    /// (noise suppression, gain control, Voice Clarity) where the device supports it. Off by default.
+    ///
+    /// Call before querying formats or building a stream: raw streams can report another format.
+    /// Earlier clones keep their setting; loopback capture is unaffected.
+    pub fn set_raw_capture(&mut self, enabled: bool) {
+        if self.raw_capture != enabled {
+            self.raw_capture = enabled;
+            // New slot rather than clearing the shared one, so earlier clones keep their client.
+            self.future_audio_client = Arc::new(Mutex::new(None));
+        }
+    }
+
+    /// Whether the endpoint supports raw streams; for a default-device handle, the current
+    /// default's.
+    pub fn raw_processing_supported(&self) -> bool {
+        com::com_initialized();
+        let Some(device) = self.immdevice() else {
+            return false;
+        };
+        unsafe {
+            device
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| {
+                    get_property_bool(&store, &PKEY_DEVICES_AUDIODEVICE_RAWPROCESSINGSUPPORTED)
+                })
+                .unwrap_or(false)
         }
     }
 
@@ -591,6 +634,15 @@ impl Device {
                 }
             }
         };
+
+        // Before any format query, so the formats reported are the raw stream's.
+        if self.raw_capture
+            && self.data_flow() == Audio::eCapture
+            && self.raw_processing_supported()
+        {
+            // Best effort: if refused, the stream keeps the effects.
+            let _ = unsafe { request_raw_stream(&audio_client) };
+        }
 
         *lock = Some(IAudioClientWrapper(audio_client));
         Ok(lock)
@@ -1179,6 +1231,38 @@ fn get_enumerator() -> &'static Enumerator {
             Enumerator(enumerator)
         }
     })
+}
+
+/// Asks an uninitialized audio client for a raw stream.
+unsafe fn request_raw_stream(client: &Audio::IAudioClient) -> windows::core::Result<()> {
+    let client2: Audio::IAudioClient2 = client.cast()?;
+    let properties = Audio::AudioClientProperties {
+        cbSize: mem::size_of::<Audio::AudioClientProperties>() as u32,
+        bIsOffload: false.into(),
+        eCategory: Audio::AudioCategory_Other,
+        Options: Audio::AUDCLNT_STREAMOPTIONS_RAW,
+    };
+    client2.SetClientProperties(&properties)
+}
+
+// Helper function to query a VT_BOOL property from a WASAPI device property store
+unsafe fn get_property_bool(
+    property_store: &IPropertyStore,
+    property_key: *const PROPERTYKEY,
+) -> Option<bool> {
+    let mut property_value = property_store.GetValue(property_key).ok()?;
+    let prop_variant = &property_value.Anonymous.Anonymous;
+
+    if prop_variant.vt != VT_BOOL {
+        StructuredStorage::PropVariantClear(&mut property_value).ok();
+        return None;
+    }
+
+    let value = prop_variant.Anonymous.boolVal.as_bool();
+
+    StructuredStorage::PropVariantClear(&mut property_value).ok();
+
+    Some(value)
 }
 
 // Helper function to query a DWORD property from a WASAPI device property store
