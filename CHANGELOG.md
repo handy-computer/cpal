@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **WASAPI**: `Device::set_raw_capture` and `Device::raw_processing_supported` for raw
+  (`AUDCLNT_STREAMOPTIONS_RAW`) capture streams.
+
 ### Fixed
 
 - **PulseAudio**: Input streams with `BufferSize::Fixed` no longer drop audio or stop after the

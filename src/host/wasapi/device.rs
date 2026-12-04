@@ -557,25 +557,21 @@ impl Device {
         }
     }
 
-    /// Requests raw capture streams (`AUDCLNT_STREAMOPTIONS_RAW`) from this device when it
-    /// supports them, bypassing the optional effects Windows and the driver apply to the
-    /// microphone (noise suppression, gain control, Voice Clarity, ...). Only always-on
-    /// endpoint processing remains. Off by default.
+    /// Asks for raw capture streams (`AUDCLNT_STREAMOPTIONS_RAW`), skipping optional mic effects
+    /// (noise suppression, gain control, Voice Clarity) where the device supports it. Off by default.
     ///
-    /// Set it before querying formats or building a stream: in raw mode the device may report
-    /// a different default format, such as the native channels of a microphone array. Applies
-    /// to this handle and clones made after the call. Loopback capture of output devices is
-    /// unaffected.
+    /// Call before querying formats or building a stream: raw streams can report another format.
+    /// Earlier clones keep their setting; loopback capture is unaffected.
     pub fn set_raw_capture(&mut self, enabled: bool) {
         if self.raw_capture != enabled {
             self.raw_capture = enabled;
-            // The cached client may have been created with the other setting.
+            // New slot rather than clearing the shared one, so earlier clones keep their client.
             self.future_audio_client = Arc::new(Mutex::new(None));
         }
     }
 
-    /// Whether the endpoint supports raw streams (`AUDCLNT_STREAMOPTIONS_RAW`), which
-    /// [`Device::set_raw_capture`] asks for. For the default device, the current one's.
+    /// Whether the endpoint supports raw streams; for a default-device handle, the current
+    /// default's.
     pub fn raw_processing_supported(&self) -> bool {
         com::com_initialized();
         let Some(device) = self.immdevice() else {
@@ -644,7 +640,7 @@ impl Device {
             && self.data_flow() == Audio::eCapture
             && self.raw_processing_supported()
         {
-            // Not fatal: the stream then goes through the effects as before.
+            // Best effort: if refused, the stream keeps the effects.
             let _ = unsafe { request_raw_stream(&audio_client) };
         }
 
@@ -1262,8 +1258,7 @@ unsafe fn get_property_bool(
         return None;
     }
 
-    // VARIANT_BOOL: 0 is false, -1 is true.
-    let value = *(&prop_variant.Anonymous as *const _ as *const i16) != 0;
+    let value = prop_variant.Anonymous.boolVal.as_bool();
 
     StructuredStorage::PropVariantClear(&mut property_value).ok();
 
