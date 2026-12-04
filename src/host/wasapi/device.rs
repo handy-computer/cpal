@@ -5,7 +5,10 @@ use std::{
     mem,
     os::windows::ffi::OsStringExt,
     ptr, slice,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+    },
     time::Duration,
 };
 
@@ -28,7 +31,7 @@ use windows::{
             Com,
             Com::{StructuredStorage, STGM_READ},
             Threading,
-            Variant::{VT_LPWSTR, VT_UI4},
+            Variant::{VT_BOOL, VT_LPWSTR, VT_UI4},
         },
         UI::Shell::PropertiesSystem::IPropertyStore,
     },
@@ -52,7 +55,30 @@ const PKEY_AUDIOENDPOINT_JACKSUBTYPE: PROPERTYKEY = PROPERTYKEY {
     pid: 8,
 };
 
+/// PKEY_Devices_AudioDevice_RawProcessingSupported - VT_BOOL, whether the endpoint accepts
+/// `AUDCLNT_STREAMOPTIONS_RAW`.
+const PKEY_DEVICES_AUDIODEVICE_RAWPROCESSINGSUPPORTED: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x8943b373_388c_4395_b557_bc6dbaffafdb),
+    pid: 2,
+};
+
 const DEFAULT_FLAGS: u32 = Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+
+/// Whether capture clients ask for raw streams; see [`set_raw_capture`].
+static RAW_CAPTURE: AtomicBool = AtomicBool::new(false);
+
+/// Requests raw capture streams (`AUDCLNT_STREAMOPTIONS_RAW`) from capture devices that
+/// support them, bypassing the optional effects Windows and the driver apply to the
+/// microphone (noise suppression, gain control, Voice Clarity, ...). Only always-on
+/// endpoint processing remains.
+///
+/// Applies to audio clients created after the call, so set it before querying or opening
+/// devices. Devices without raw support, and loopback capture of output devices, are
+/// unaffected. In raw mode the device may report a different default format, such as the
+/// native channels of a microphone array.
+pub fn set_raw_capture(enabled: bool) {
+    RAW_CAPTURE.store(enabled, Ordering::Relaxed);
+}
 
 /// Wrapper because of that stupid decision to remove `Send` and `Sync` from raw pointers.
 #[derive(Clone)]
@@ -545,6 +571,24 @@ impl Device {
         }
     }
 
+    /// Whether the endpoint supports raw streams (`AUDCLNT_STREAMOPTIONS_RAW`), which
+    /// [`set_raw_capture`] asks for. For the default device, the current one's.
+    pub fn raw_processing_supported(&self) -> bool {
+        com::com_initialized();
+        let Some(device) = self.immdevice() else {
+            return false;
+        };
+        unsafe {
+            device
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| {
+                    get_property_bool(&store, &PKEY_DEVICES_AUDIODEVICE_RAWPROCESSINGSUPPORTED)
+                })
+                .unwrap_or(false)
+        }
+    }
+
     /// Creates a `DefaultDeviceMonitor` for default-device streams, or `None` for specific devices.
     fn default_device_monitor(&self) -> Result<Option<DefaultDeviceMonitor>, Error> {
         let flow = match &self.device {
@@ -591,6 +635,15 @@ impl Device {
                 }
             }
         };
+
+        // Before any format query, so the formats reported are the raw stream's.
+        if RAW_CAPTURE.load(Ordering::Relaxed)
+            && self.data_flow() == Audio::eCapture
+            && self.raw_processing_supported()
+        {
+            // Not fatal: the stream then goes through the effects as before.
+            let _ = unsafe { request_raw_stream(&audio_client) };
+        }
 
         *lock = Some(IAudioClientWrapper(audio_client));
         Ok(lock)
@@ -1179,6 +1232,39 @@ fn get_enumerator() -> &'static Enumerator {
             Enumerator(enumerator)
         }
     })
+}
+
+/// Asks an uninitialized audio client for a raw stream.
+unsafe fn request_raw_stream(client: &Audio::IAudioClient) -> windows::core::Result<()> {
+    let client2: Audio::IAudioClient2 = client.cast()?;
+    let properties = Audio::AudioClientProperties {
+        cbSize: mem::size_of::<Audio::AudioClientProperties>() as u32,
+        bIsOffload: false.into(),
+        eCategory: Audio::AudioCategory_Other,
+        Options: Audio::AUDCLNT_STREAMOPTIONS_RAW,
+    };
+    client2.SetClientProperties(&properties)
+}
+
+// Helper function to query a VT_BOOL property from a WASAPI device property store
+unsafe fn get_property_bool(
+    property_store: &IPropertyStore,
+    property_key: *const PROPERTYKEY,
+) -> Option<bool> {
+    let mut property_value = property_store.GetValue(property_key).ok()?;
+    let prop_variant = &property_value.Anonymous.Anonymous;
+
+    if prop_variant.vt != VT_BOOL {
+        StructuredStorage::PropVariantClear(&mut property_value).ok();
+        return None;
+    }
+
+    // VARIANT_BOOL: 0 is false, -1 is true.
+    let value = *(&prop_variant.Anonymous as *const _ as *const i16) != 0;
+
+    StructuredStorage::PropVariantClear(&mut property_value).ok();
+
+    Some(value)
 }
 
 // Helper function to query a DWORD property from a WASAPI device property store
